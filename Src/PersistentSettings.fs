@@ -15,30 +15,44 @@ type PersistentSettings (settingsFile:IO.FileInfo, separator:char, errorLogger:s
     let  sep  = separator // key value separator
     let settingsDict = new Collections.Concurrent.ConcurrentDictionary<string,string>()
 
+    let reloaded = new Event<string[]>()
+
+    // The text of the file as this class read or saved it the last time, and the one before.
+    // So that Reload() can ignore the file changes of its own saving.
+    // The one before is needed because the text is taken a moment before it is written to the file.
+    // Only accessed with a lock on settingsDict, the same lock the writer uses.
+    let mutable knownText : string = null
+    let mutable prevKnownText : string = null
+
     let writer =
         if not settingsFile.Directory.Exists then
             IO.Directory.CreateDirectory(settingsFile.DirectoryName)  |> ignore
         SaveReadWriter(settingsFile.FullName, settingsDict, errorLogger)
 
+    /// Parses the text of a settings file into key-value pairs.
+    let parse (text:string) =
+        let d = Collections.Generic.Dictionary<string,string>()
+        for ln in text.Split([|"\r\n"; "\n"; "\r"|], StringSplitOptions.None) do
+            if not <| String.IsNullOrWhiteSpace ln then // ignore empty lines
+                match ln.IndexOf(sep) with
+                | -1 -> errorLogger (sprintf "Bad line in settings file: '%s'" ln)
+                | i ->
+                    let k = ln.Substring(0,i).Trim()
+                    let v = ln.Substring(i+1).Trim() // + 1 to skip sep, empty if the line ends with sep
+                    d.[k] <- v // TODO allow for comments? tricky because comments need to be saved back too
+        d
+
     do
         match writer.CreateFileIfMissing("") with
         | Failed -> () //errors get logged to errorLogger function
-        | Created -> () //for case when Settings file is not found. (This is expected on first use of the App.)"
+        | Created -> knownText <- "" //for case when Settings file is not found. (This is expected on first use of the App.)"
         | ExitedAlready ->
-            match writer.ReadAllLines() with
+            match writer.ReadAllText() with
             |None -> () //errors get logged
-            |Some lns ->
-                for ln in lns do
-                    if not <| String.IsNullOrWhiteSpace ln then // ignore empty lines
-                        match ln.IndexOf(sep) with
-                        | -1 -> errorLogger (sprintf "Bad line in settings file: '%s'" ln)
-                        | i ->
-                            let k = ln.Substring(0,i).Trim()
-                            if ln.Length > i then
-                                let v = ln.Substring(i+1).Trim() // + 1 to skip sep
-                                settingsDict.[k] <- v // TODO allow for comments? tricky because comments need to be saved back too
-                            else
-                                settingsDict.[k] <- "" // empty value
+            |Some text ->
+                knownText <- text
+                for KeyValue(k,v) in parse text do
+                    settingsDict.[k] <- v
 
 
 
@@ -46,7 +60,13 @@ type PersistentSettings (settingsFile:IO.FileInfo, separator:char, errorLogger:s
         let sb = StringBuilder()
         for KeyValue(k,v) in settingsDict |> Seq.sortBy (fun (KeyValue(k,_)) -> k) do // sorted for better debugging
             sb.Append(k).Append(sep).AppendLine(v) |> ignore
-        sb.ToString()
+        let text = sb.ToString()
+        lock settingsDict (fun () -> // this function is only called right before the text is written to the file
+            if text <> knownText then
+                prevKnownText <- knownText
+                knownText <- text
+            )
+        text
 
     let tryGet k =
          match settingsDict.TryGetValue k with
@@ -153,6 +173,49 @@ type PersistentSettings (settingsFile:IO.FileInfo, separator:char, errorLogger:s
     member this.TryGetInt (key) = tryGet key |> Option.bind pInt
     member this.TryGetFloat (key) = tryGet key |> Option.bind pFloat
     member this.TryGetBool (key) = tryGet key |> Option.bind pBool
+
+
+    /// Reads the settings file again, e.g. after it was edited in another program.
+    /// The settings in the file replace all current settings. Settings that are not in the file anymore are removed.
+    /// Settings that were set but not saved yet are lost.
+    /// Does nothing if the file has the same text as the one this class read or saved the last time.
+    /// So the file changes from its own saving are ignored.
+    /// Returns the keys that were added, changed or removed, and raises the Reloaded event with them if there are any.
+    /// Returns an empty array if the file does not exist or can not be read. Read errors are reported to the errorLogger.
+    member this.Reload() : string[] =
+        let changed =
+            if not (IO.File.Exists settingsFile.FullName) then
+                [||] // it gets created again on the next save
+            else
+                lock settingsDict (fun () -> // so that the writer can not save in between, it uses the same lock
+                    match writer.ReadAllText() with
+                    | None -> [||] // errors get logged
+                    | Some text when text = knownText || text = prevKnownText -> [||] // our own saving, or no change
+                    | Some text ->
+                        knownText <- text
+                        prevKnownText <- text // so that a later edit back to the previous text is not ignored
+                        let fromFile = parse text
+                        let changed = ResizeArray<string>()
+                        for k in Seq.toArray settingsDict.Keys do
+                            if not (fromFile.ContainsKey k) then
+                                settingsDict.TryRemove k |> ignore
+                                changed.Add k
+                        for KeyValue(k,v) in fromFile do
+                            match settingsDict.TryGetValue k with
+                            | true, old when old = v -> ()
+                            | _ ->
+                                settingsDict.[k] <- v
+                                changed.Add k
+                        changed.ToArray()
+                    )
+        if changed.Length > 0 then
+            reloaded.Trigger changed // outside of the lock
+        changed
+
+    /// Raised by Reload() when it added, changed or removed settings, with their keys.
+    /// Raised on the thread that called Reload().
+    [<CLIEvent>]
+    member this.Reloaded : IEvent<string[]> = reloaded.Publish
 
 
 

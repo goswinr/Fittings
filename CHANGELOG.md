@@ -5,7 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.11.0] - 2025-02-13
+### Added
+- PersistentSettings.Reload() reads the settings file again after another program changed it, and raises the new Reloaded event with the changed keys. Changes from its own saving are ignored.
+
 ### Changed
 - Target net48 instead of net472
 - Compile against FSharp.Core 6.0.7 (0.10.0 was accidentally compiled against FSharp.Core 9.0), so it works with FSharp.Core 6.0.7 and newer. FSharp.Core is still not a package dependency
