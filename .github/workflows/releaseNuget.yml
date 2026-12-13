@@ -5,9 +5,15 @@ on:
     tags:
       - '[0-9]+.[0-9]+.[0-9]+'
 
+permissions:
+  contents: read
+
 jobs:
   publish:
     runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write # to request the GitHub OIDC token for NuGet trusted publishing
 
     steps:
     - name: Checkout repository
@@ -44,5 +50,19 @@ jobs:
           exit 1
         fi 
 
+    - name: NuGet login via OIDC (trusted publishing)
+      # Exchanges the GitHub OIDC token for a short-lived NuGet API key, so no long-lived API key secret is needed.
+      # Requires a trusted publishing policy on nuget.org for goswinr/Fittings and this workflow file (releaseNuget.yml).
+      uses: NuGet/login@v1.2.0
+      id: nuget-login
+      with:
+        user: goswinr # nuget.org profile name of the package owner, not the email
+
     - name: Publish NuGet package
-      run: dotnet nuget push  ./Src/bin/Release/Fittings.${{ github.ref_name}}.symbols.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json
+      run: |
+        $nupkgPath = "./Src/bin/Release/Fittings.${{ github.ref_name }}.nupkg"
+        if (-not (Test-Path $nupkgPath)) {
+          Write-Error "Package file $nupkgPath not found."
+          exit 1
+        }
+        dotnet nuget push $nupkgPath --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json
